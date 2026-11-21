@@ -17,6 +17,8 @@ name="$(basename "$app" .app)"
 work="$(mktemp -d)"
 staged="$work/$name.app"
 archive="${dmg%.dmg}.zip"
+icon_name="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$app/Contents/Info.plist")"
+icon="$staged/Contents/Resources/${icon_name%.icns}.icns"
 trap 'rm -rf "$work"' EXIT
 
 notarize() {
@@ -37,6 +39,7 @@ fi
 rm -f "$dmg"
 uvx --from "dmgbuild==$DMGBUILD_VERSION" dmgbuild \
     -s "$here/dmg.settings.py" -D app="$staged" -D background="$here/dmg/background.png" \
+    -D icon="$icon" \
     "$name" "$dmg"
 codesign --timestamp --sign "$identity" "$dmg"
 
