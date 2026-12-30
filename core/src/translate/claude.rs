@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::retry::{Failure, RetryPolicy};
 use super::{BatchRequest, Translator};
-use crate::auth::CredentialProvider;
+use crate::auth::{Credential, CredentialProvider};
 use crate::error::{AppError, AppResult};
 
 const MODEL: &str = "claude-sonnet-5-5";
@@ -65,12 +65,26 @@ impl ClaudeTranslator {
             return response.text().await.map_err(transport_failure);
         }
         let retry_after = retry_after(&response);
-        let error = AppError::Api(describe_error(status, &response.text().await.unwrap_or_default()));
-        Err(if is_retryable(status) {
+        let reason = describe_error(status, &response.text().await.unwrap_or_default());
+        Err(self.refusal(status, reason, retry_after, &credential).await)
+    }
+
+    async fn refusal(
+        &self,
+        status: StatusCode,
+        reason: String,
+        retry_after: Option<Duration>,
+        credential: &Credential,
+    ) -> Failure {
+        if status == StatusCode::UNAUTHORIZED {
+            return Failure::Fatal(self.credentials.rejected(credential, &reason).await);
+        }
+        let error = AppError::Api(reason);
+        if is_retryable(status) {
             Failure::Transient { error, retry_after }
         } else {
             Failure::Fatal(error)
-        })
+        }
     }
 }
 
@@ -355,6 +369,36 @@ mod tests {
         assert!(is_retryable(StatusCode::from_u16(529).unwrap()));
         assert!(!is_retryable(StatusCode::BAD_REQUEST));
         assert!(!is_retryable(StatusCode::UNAUTHORIZED));
+    }
+
+    struct ExpiredLogin;
+
+    #[async_trait]
+    impl CredentialProvider for ExpiredLogin {
+        async fn credential(&self) -> AppResult<Credential> {
+            Ok(Credential::OAuth("expired".into()))
+        }
+
+        async fn rejected(&self, _: &Credential, reason: &str) -> AppError {
+            AppError::Auth(format!("log in again ({reason})"))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_unauthorized_response_is_blamed_on_the_credential() {
+        let translator = ClaudeTranslator::new(Box::new(ExpiredLogin)).unwrap();
+        let credential = translator.credentials.credential().await.unwrap();
+        let refusal = |status| translator.refusal(status, "no".into(), None, &credential);
+
+        assert!(matches!(
+            refusal(StatusCode::UNAUTHORIZED).await,
+            Failure::Fatal(AppError::Auth(m)) if m == "log in again (no)"
+        ));
+        assert!(matches!(refusal(StatusCode::BAD_REQUEST).await, Failure::Fatal(AppError::Api(_))));
+        assert!(matches!(
+            refusal(StatusCode::TOO_MANY_REQUESTS).await,
+            Failure::Transient { error: AppError::Api(_), .. }
+        ));
     }
 
     #[test]

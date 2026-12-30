@@ -1,7 +1,9 @@
+use std::process::Output;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::error::{AppError, AppResult};
@@ -11,7 +13,7 @@ const ANT: &str = "ant";
 const SAVED_KEY_SOURCE: &str = "your saved API key";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const TOKEN_TTL: Duration = Duration::from_secs(60);
-const MINT_TIMEOUT: Duration = Duration::from_secs(30);
+const ANT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -35,6 +37,14 @@ impl Credential {
 #[async_trait]
 pub trait CredentialProvider: Send + Sync {
     async fn credential(&self) -> AppResult<Credential>;
+
+    /// Reports that the API turned `credential` down for `reason`. It is not handed out again
+    /// from a cache, and the error says how to replace it.
+    async fn rejected(&self, credential: &Credential, reason: &str) -> AppError;
+}
+
+fn rejection(source: &str, remedy: &str, reason: &str) -> AppError {
+    AppError::Auth(format!("{source} was rejected ({reason}); {remedy}"))
 }
 
 /// A provider whose origin the UI can name.
@@ -48,6 +58,10 @@ pub struct StaticApiKey(String);
 impl CredentialProvider for StaticApiKey {
     async fn credential(&self) -> AppResult<Credential> {
         Ok(Credential::ApiKey(self.0.clone()))
+    }
+
+    async fn rejected(&self, _: &Credential, reason: &str) -> AppError {
+        rejection(&self.describe(), "replace it in your shell, or save a key in Settings (⌘,)", reason)
     }
 }
 
@@ -107,23 +121,26 @@ impl AntProfile {
         if let Some(profile) = profile {
             command.args(["--profile", profile]);
         }
-        let run = command.args(["auth", "print-credentials", "--access-token"]).output();
-        let output = tokio::time::timeout(MINT_TIMEOUT, run)
-            .await
-            .map_err(|_| AppError::Auth(format!("`ant` did not respond within {}s", MINT_TIMEOUT.as_secs())))?
-            .map_err(|e| AppError::Auth(format!("cannot run `ant`: {e}")))?;
+        let output = answer(command.args(["auth", "print-credentials", "--access-token"])).await?;
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if output.status.success() && !token.is_empty() {
             Ok(token)
         } else {
             Err(AppError::Auth(format!(
-                "{} has no usable token; run `{}` ({})",
+                "{} has no usable token ({}); {}",
                 describe_profile(profile),
-                login_command(profile),
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&output.stderr).trim(),
+                login_advice(profile)
             )))
         }
     }
+}
+
+async fn answer(command: &mut Command) -> AppResult<Output> {
+    tokio::time::timeout(ANT_TIMEOUT, command.output())
+        .await
+        .map_err(|_| AppError::Auth(format!("`ant` did not respond within {}s", ANT_TIMEOUT.as_secs())))?
+        .map_err(|e| AppError::Auth(format!("cannot run `ant`: {e}")))
 }
 
 fn describe_profile(profile: Option<&str>) -> String {
@@ -133,11 +150,11 @@ fn describe_profile(profile: Option<&str>) -> String {
     }
 }
 
-fn login_command(profile: Option<&str>) -> String {
-    match profile {
-        Some(name) => format!("ant auth login --profile {name}"),
-        None => "ant auth login".into(),
-    }
+/// The command has a line to itself, unquoted, so that copying it picks up nothing else: `ant`
+/// takes a stray quote as part of the profile's name.
+fn login_advice(profile: Option<&str>) -> String {
+    let option = profile.map(|name| format!(" --profile {name}")).unwrap_or_default();
+    format!("log in again with:\nant auth login{option}")
 }
 
 #[async_trait]
@@ -157,6 +174,18 @@ impl CredentialProvider for AntProfile {
             at: Instant::now(),
         });
         Ok(Credential::OAuth(token))
+    }
+
+    /// `ant` hands out an expired token, and reports success, when it cannot refresh it. So the
+    /// API is the first to notice that a login has run out.
+    async fn rejected(&self, credential: &Credential, reason: &str) -> AppError {
+        let is_rejected = |minted: &mut Minted| *credential == Credential::OAuth(minted.token.clone());
+        let profile = match self.cached.lock().await.take_if(is_rejected) {
+            Some(minted) => minted.profile,
+            None => self.profile(),
+        };
+        let profile = profile.as_deref();
+        rejection(&describe_profile(profile), &login_advice(profile), reason)
     }
 }
 
@@ -254,15 +283,33 @@ impl CredentialProvider for CredentialChain {
         }
         match self.shell().await {
             Some(provider) => provider.credential().await,
-            None => Err(AppError::Auth("no Anthropic API key; add one in Settings (⌘,)".into())),
+            None => Err(no_credential()),
         }
     }
+
+    async fn rejected(&self, credential: &Credential, reason: &str) -> AppError {
+        if self.saved_key.get().is_some() {
+            return rejection(SAVED_KEY_SOURCE, "replace it in Settings (⌘,)", reason);
+        }
+        match self.shell().await {
+            Some(provider) => provider.rejected(credential, reason).await,
+            None => no_credential(),
+        }
+    }
+}
+
+fn no_credential() -> AppError {
+    AppError::Auth("no Anthropic API key; add one in Settings (⌘,)".into())
 }
 
 #[async_trait]
 impl<T: CredentialProvider + ?Sized> CredentialProvider for Arc<T> {
     async fn credential(&self) -> AppResult<Credential> {
         (**self).credential().await
+    }
+
+    async fn rejected(&self, credential: &Credential, reason: &str) -> AppError {
+        (**self).rejected(credential, reason).await
     }
 }
 
@@ -387,11 +434,55 @@ mod tests {
 
         assert_eq!(
             named.to_string(),
-            "authentication failed: ant profile 'mine' has no usable token; run `ant auth login --profile mine` (not logged in)"
+            "authentication failed: ant profile 'mine' has no usable token (not logged in); log in again with:\nant auth login --profile mine"
         );
         assert_eq!(
             active.to_string(),
-            "authentication failed: the active ant profile has no usable token; run `ant auth login` (not logged in)"
+            "authentication failed: the active ant profile has no usable token (not logged in); log in again with:\nant auth login"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_minted_again_and_the_error_names_the_login_command() {
+        let bin = path_with_ant();
+        let ant = AntProfile::new(shell_with(&bin, ""), chosen(Some("mine")));
+        let stale = ant.credential().await.unwrap();
+
+        let error = ant.rejected(&stale, "HTTP 401: expired").await;
+
+        assert_eq!(
+            error.to_string(),
+            "authentication failed: ant profile 'mine' was rejected (HTTP 401: expired); log in again with:\nant auth login --profile mine"
+        );
+        ant.credential().await.unwrap();
+        assert_eq!(runs(&bin), 2);
+    }
+
+    #[tokio::test]
+    async fn a_late_rejection_of_an_older_token_keeps_the_newer_one() {
+        let bin = path_with_ant();
+        let ant = AntProfile::new(shell_with(&bin, ""), chosen(Some("mine")));
+        ant.credential().await.unwrap();
+
+        ant.rejected(&token("older"), "HTTP 401: expired").await;
+
+        ant.credential().await.unwrap();
+        assert_eq!(runs(&bin), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_traced_to_where_it_came_from() {
+        let shell = ProcessEnv::from_vars([("ANTHROPIC_API_KEY", "from-shell")]);
+        let chain = CredentialChain::new(Box::new(shell));
+        let from_shell = chain.credential().await.unwrap();
+        let error = chain.rejected(&from_shell, "HTTP 401: invalid").await.to_string();
+        assert!(error.contains("ANTHROPIC_API_KEY was rejected"), "{error}");
+
+        chain.save_key(Some("saved".into()));
+        let saved = chain.credential().await.unwrap();
+        assert_eq!(
+            chain.rejected(&saved, "HTTP 401: invalid").await.to_string(),
+            "authentication failed: your saved API key was rejected (HTTP 401: invalid); replace it in Settings (⌘,)"
         );
     }
 
