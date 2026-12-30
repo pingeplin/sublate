@@ -302,4 +302,70 @@ struct ContentModelTests {
         #expect(model.status == .failure("yt-dlp failed: no formats\nClaude API error: overloaded"))
         #expect(model.files.isEmpty)
     }
+
+    @Test func retryRepeatsOnlyTheFailedTranslationAndKeepsTheVideo() async {
+        backend.subtitles = .failure(.Failed(message: "authentication failed: log in again"))
+        let model = await fetched()
+        await model.getContent()
+        #expect(model.canRetry)
+
+        backend.subtitles = .success(
+            SubtitleFiles(sourcePath: "/out/a.en.srt", translatedPath: "/out/a.zh-TW.srt", cueCount: 2)
+        )
+        await model.retry()
+
+        #expect(backend.videoRequests.count == 1)
+        #expect(backend.subtitleRequests.count == 2)
+        #expect(model.files.map(\.label) == ["Video", "Source subtitle (en)", "Translated subtitle (zh-TW, 2 cues)"])
+        #expect(model.progress == JobProgress(video: .downloaded, subtitles: .translating(done: 2, total: 2)))
+        #expect(model.status == .info("Done."))
+        #expect(!model.canRetry)
+    }
+
+    @Test func retryRepeatsOnlyTheFailedVideo() async {
+        backend.video = .failure(.Failed(message: "yt-dlp failed: timeout"))
+        let model = await fetched()
+        await model.getContent()
+
+        await model.retry()
+
+        #expect(backend.videoRequests.count == 2)
+        #expect(backend.subtitleRequests.count == 1)
+        #expect(model.canRetry)
+    }
+
+    @Test func retryKeepsTheOptionsOfTheFailedJob() async {
+        backend.subtitles = .failure(.Failed(message: "Claude API error: overloaded"))
+        let model = await fetched()
+        await model.getContent()
+        model.targetCode = "en"
+        model.sourceTrack = VideoMetadata.koreanAuto
+        model.outputDirectory = URL(filePath: "/elsewhere")
+
+        await model.retry()
+
+        #expect(backend.subtitleRequests.count == 2)
+        #expect(backend.subtitleRequests.first == backend.subtitleRequests.last)
+    }
+
+    @Test func thereIsNothingToRetryUntilAJobFails() async {
+        let model = await fetched()
+        #expect(!model.canRetry)
+
+        await model.getContent()
+        #expect(!model.canRetry)
+        await model.retry()
+
+        #expect(backend.videoRequests.count == 1)
+    }
+
+    @Test func fetchingAnotherVideoDropsTheFailedJob() async {
+        backend.video = .failure(.Failed(message: "yt-dlp failed: timeout"))
+        let model = await fetched()
+        await model.getContent()
+
+        await model.fetchMetadata()
+
+        #expect(!model.canRetry)
+    }
 }

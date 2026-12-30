@@ -17,7 +17,15 @@ struct URLSection: View {
             }
         } footer: {
             if model.isBusy || model.status != .idle {
-                StatusLine(status: model.status, isBusy: model.isBusy)
+                HStack(alignment: .firstTextBaseline) {
+                    StatusLine(status: model.status, isBusy: model.isBusy)
+                    if model.canRetry {
+                        Button("Retry") {
+                            Task { await model.retry() }
+                        }
+                        .help("Runs only what failed again, with the same options.")
+                    }
+                }
             }
         }
         // Focus requested synchronously on appear is ignored; one run-loop turn later it takes effect.

@@ -64,6 +64,26 @@ enum SubtitleProgress: Equatable, Sendable {
     }
 }
 
+/// Everything one job needs, fixed when it starts, so that a retry repeats the same request.
+struct ContentJob {
+    struct Download {
+        let maxHeight: UInt32?
+        let format: VideoFormat
+    }
+
+    struct Translation {
+        let track: SubtitleTrack
+        let target: String
+    }
+
+    let video: VideoRef
+    let directory: String
+    var download: Download?
+    var translation: Translation?
+
+    var isEmpty: Bool { download == nil && translation == nil }
+}
+
 struct JobProgress: Equatable {
     /// `nil` when the video isn't part of the job.
     var video: VideoProgress?

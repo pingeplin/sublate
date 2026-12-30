@@ -32,6 +32,9 @@ public final class ContentModel: JobActivity {
         progress?.video.map { VideoProgressDisplay($0, jobRunning: isDownloadingVideo) }
     }
 
+    /// The part of the last job that failed.
+    private var unfinished: ContentJob?
+
     private let backend: any ContentBackend
 
     init(backend: any ContentBackend, outputDirectory: URL) {
@@ -48,6 +51,10 @@ public final class ContentModel: JobActivity {
         !isBusy && video != nil && (content.includesVideo || sourceTrack != nil)
     }
 
+    var canRetry: Bool {
+        !isBusy && unfinished != nil
+    }
+
     func start() {
         languages = backend.targetLanguages()
     }
@@ -55,6 +62,7 @@ public final class ContentModel: JobActivity {
     func fetchMetadata() async {
         isBusy = true
         defer { isBusy = false }
+        unfinished = nil
         status = .info("Fetching metadata…")
         do {
             let fetched = try await backend.fetchMetadata(url: urlText)
@@ -70,48 +78,66 @@ public final class ContentModel: JobActivity {
         }
     }
 
-    /// Downloads the video and translates the subtitle side by side, each only when the chosen
-    /// content includes it; one failing doesn't stop the other.
     func getContent() async {
         guard canGetContent, let video else { return }
-        let reference = video.reference
-        let directory = outputDirectory.filePath
-        let withVideo = content.includesVideo
-        let height = maxHeight
-        let format = videoFormat
         let track = content.includesSubtitles ? sourceTrack : nil
-        let target = targetCode
-
         files = []
         progress = JobProgress(
-            video: withVideo ? VideoProgress(steps: []) : nil,
-            subtitles: content.includesSubtitles ? (track == nil ? .unavailable : .downloading) : nil
+            video: nil,
+            subtitles: content.includesSubtitles && track == nil ? .unavailable : nil
         )
+        await run(ContentJob(
+            video: video.reference,
+            directory: outputDirectory.filePath,
+            download: content.includesVideo ? .init(maxHeight: maxHeight, format: videoFormat) : nil,
+            translation: track.map { .init(track: $0, target: targetCode) }
+        ))
+    }
+
+    /// Repeats only what failed, as it was first asked for; what succeeded is kept.
+    func retry() async {
+        guard canRetry, let unfinished else { return }
+        await run(unfinished)
+    }
+
+    /// Downloads the video and translates the subtitle side by side, each only when it is part
+    /// of the job; one failing doesn't stop the other.
+    private func run(_ job: ContentJob) async {
         isBusy = true
         defer { isBusy = false }
+        unfinished = nil
         status = .info("Working…")
+        if job.download != nil { progress?.video = VideoProgress(steps: []) }
+        if job.translation != nil { progress?.subtitles = .downloading }
 
         async let videoFailure = failure {
-            if withVideo { try await downloadVideo(reference, maxHeight: height, format: format, to: directory) }
+            if let download = job.download { try await downloadVideo(job.video, download, to: job.directory) }
         }
         async let subtitleFailure = failure {
-            if let track { try await translateSubtitles(reference, track: track, target: target, to: directory) }
+            if let translation = job.translation {
+                try await translateSubtitles(job.video, translation, to: job.directory)
+            }
         }
-        let failures = await [videoFailure, subtitleFailure].compactMap { $0 }
+        let (videoError, subtitleError) = await (videoFailure, subtitleFailure)
+
+        var remaining = job
+        if videoError == nil { remaining.download = nil }
+        if subtitleError == nil { remaining.translation = nil }
+        unfinished = remaining.isEmpty ? nil : remaining
+        let failures = [videoError, subtitleError].compactMap { $0 }
         status = failures.isEmpty ? .info("Done.") : .failure(failures.joined(separator: "\n"))
     }
 
-    private func downloadVideo(
-        _ video: VideoRef,
-        maxHeight: UInt32?,
-        format: VideoFormat,
-        to directory: String
-    ) async throws {
+    private func downloadVideo(_ video: VideoRef, _ download: ContentJob.Download, to directory: String) async throws {
         isDownloadingVideo = true
         defer { isDownloadingVideo = false }
         let path = try await tracking({ self.progress?.video = $0 }) { [backend] channel in
             try await backend.downloadVideo(
-                video: video, outDir: directory, maxHeight: maxHeight, format: format, listener: channel
+                video: video,
+                outDir: directory,
+                maxHeight: download.maxHeight,
+                format: download.format,
+                listener: channel
             )
         }
         files.append(OutputFile(label: "Video", url: URL(filePath: path)))
@@ -119,10 +145,10 @@ public final class ContentModel: JobActivity {
 
     private func translateSubtitles(
         _ video: VideoRef,
-        track: SubtitleTrack,
-        target: String,
+        _ translation: ContentJob.Translation,
         to directory: String
     ) async throws {
+        let (track, target) = (translation.track, translation.target)
         let output = try await tracking({ self.progress?.subtitles = $0 }) { [backend] channel in
             try await backend.translateSubtitles(
                 video: video, outDir: directory, track: track, target: target, listener: channel
