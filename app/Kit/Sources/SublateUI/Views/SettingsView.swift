@@ -31,16 +31,18 @@ public struct SettingsView: View {
                 Text("Subtitles are translated with your key, which is kept in your Keychain.")
             }
 
-            Section {
-                TextField("ant profile", text: $model.antProfileDraft, prompt: Text("Active profile"))
-                    .onSubmit(saveProfile)
-                HStack {
-                    Spacer()
-                    Button("Save", action: saveProfile)
-                        .disabled(!model.canSaveAntProfile)
+            if model.offersAntProfile {
+                Section {
+                    Picker("ant profile", selection: antProfile) {
+                        Text("Active profile").tag(String?.none)
+                        Divider()
+                        ForEach(model.antProfileChoices, id: \.self) { name in
+                            Text(name).tag(String?.some(name))
+                        }
+                    }
+                } footer: {
+                    Text("Without a key, Sublate gets a token from the ant command line tool, if it is installed. “Active profile” follows the one that is active in ant.")
                 }
-            } footer: {
-                Text("Without a key, Sublate gets a token from the ant command line tool, if it is installed. Leave the profile empty to use the one that is active in ant.")
             }
 
             Section {
@@ -123,6 +125,17 @@ public struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
+        .task { await model.refreshAntProfiles() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.refreshAntProfiles() }
+        }
+    }
+
+    private var antProfile: Binding<String?> {
+        Binding(
+            get: { model.antProfile },
+            set: { name in Task { await model.choose(antProfile: name) } }
+        )
     }
 
     private var keyPrompt: String {
@@ -132,10 +145,5 @@ public struct SettingsView: View {
     private func save() {
         guard model.canSaveKey else { return }
         Task { await model.saveKey() }
-    }
-
-    private func saveProfile() {
-        guard model.canSaveAntProfile else { return }
-        Task { await model.saveAntProfile() }
     }
 }

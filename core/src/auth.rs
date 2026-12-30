@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -48,8 +49,14 @@ fn rejection(source: &str, remedy: &str, reason: &str) -> AppError {
 }
 
 /// A provider whose origin the UI can name.
+#[async_trait]
 pub trait CredentialSource: CredentialProvider {
     fn describe(&self) -> String;
+
+    /// The names of the profiles the user can choose between; none when there is no choice.
+    async fn profiles(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub struct StaticApiKey(String);
@@ -65,6 +72,7 @@ impl CredentialProvider for StaticApiKey {
     }
 }
 
+#[async_trait]
 impl CredentialSource for StaticApiKey {
     fn describe(&self) -> String {
         "ANTHROPIC_API_KEY".into()
@@ -84,6 +92,12 @@ impl SavedSetting {
     fn get(&self) -> Option<String> {
         self.0.read().expect("saved setting lock").clone()
     }
+}
+
+/// One entry of `ant profile list`.
+#[derive(Deserialize)]
+struct ListedProfile {
+    name: String,
 }
 
 struct Minted {
@@ -189,9 +203,23 @@ impl CredentialProvider for AntProfile {
     }
 }
 
+#[async_trait]
 impl CredentialSource for AntProfile {
     fn describe(&self) -> String {
         describe_profile(self.profile().as_deref())
+    }
+
+    /// `ant` prints one JSON object after another. An `ant` that cannot list its profiles
+    /// offers none.
+    async fn profiles(&self) -> Vec<String> {
+        let mut command = self.env.command(ANT);
+        let listing = answer(command.args(["--format", "json", "profile", "list"])).await;
+        let output = listing.map(|output| output.stdout).unwrap_or_default();
+        serde_json::Deserializer::from_slice(&output)
+            .into_iter::<ListedProfile>()
+            .map_while(Result::ok)
+            .map(|profile| profile.name)
+            .collect()
     }
 }
 
@@ -267,6 +295,14 @@ impl CredentialChain {
             return Some(SAVED_KEY_SOURCE.into());
         }
         self.shell().await.map(CredentialSource::describe)
+    }
+
+    /// The `ant` profiles the user can choose between.
+    pub async fn profiles(&self) -> Vec<String> {
+        match self.shell().await {
+            Some(source) => source.profiles().await,
+            None => Vec::new(),
+        }
     }
 
     async fn shell(&self) -> Option<&dyn CredentialSource> {
@@ -440,6 +476,35 @@ mod tests {
             active.to_string(),
             "authentication failed: the active ant profile has no usable token (not logged in); log in again with:\nant auth login"
         );
+    }
+
+    #[tokio::test]
+    async fn the_profiles_to_choose_from_are_the_ones_ant_lists() {
+        let bin = path_with_scripted_ant(
+            r#"[ "$*" = "--format json profile list" ] || exit 1
+echo '{ "name": "default", "active": false }'
+echo '{ "name": "work", "active": true }'"#,
+        );
+        let chain = CredentialChain::new(Box::new(shell_with(&bin, "")));
+
+        assert_eq!(chain.profiles().await, ["default", "work"]);
+    }
+
+    #[tokio::test]
+    async fn a_shell_without_ant_offers_no_profiles() {
+        let empty = tempfile::tempdir().unwrap();
+        let chain = CredentialChain::new(Box::new(shell_with(&empty, "")));
+
+        assert!(chain.profiles().await.is_empty());
+        assert_eq!(chain.source().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_ant_that_cannot_list_its_profiles_offers_none() {
+        let bin = path_with_scripted_ant("echo 'No help topic for profile'; exit 3");
+        let chain = CredentialChain::new(Box::new(shell_with(&bin, "")));
+
+        assert!(chain.profiles().await.is_empty());
     }
 
     #[tokio::test]

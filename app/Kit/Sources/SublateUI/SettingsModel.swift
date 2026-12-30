@@ -24,11 +24,12 @@ enum YtdlpState: Equatable {
 @Observable
 public final class SettingsModel {
     var apiKeyDraft = ""
-    var antProfileDraft = ""
 
     private(set) var credential = CredentialState.checking
     private(set) var hasSavedKey = false
+    /// `nil` leaves the choice to the shell, and then to `ant`.
     private(set) var antProfile: String?
+    private var listedAntProfiles: [String] = []
     private(set) var ytdlp = YtdlpState.checking
     private(set) var isUpdating = false
     private(set) var ytdlpStatus = Status.idle
@@ -48,8 +49,15 @@ public final class SettingsModel {
         !apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var canSaveAntProfile: Bool {
-        draftedAntProfile != antProfile
+    /// Includes the chosen profile even when `ant` no longer lists it.
+    var antProfileChoices: [String] {
+        guard let antProfile, !listedAntProfiles.contains(antProfile) else { return listedAntProfiles }
+        return listedAntProfiles + [antProfile]
+    }
+
+    /// Most users have no `ant`, and the setting would mean nothing to them.
+    var offersAntProfile: Bool {
+        !antProfileChoices.isEmpty
     }
 
     func start() async {
@@ -60,6 +68,7 @@ public final class SettingsModel {
             status = .failure(error.userMessage)
             await refreshCredential()
         }
+        await refreshAntProfiles()
         await updateYtdlp(force: false)
     }
 
@@ -79,9 +88,12 @@ public final class SettingsModel {
         }
     }
 
-    /// An empty name leaves the choice to the shell, and then to `ant`.
-    func saveAntProfile() async {
-        let name = draftedAntProfile
+    /// A login in the terminal can add a profile at any time.
+    func refreshAntProfiles() async {
+        listedAntProfiles = await backend.antProfiles()
+    }
+
+    func choose(antProfile name: String?) async {
         profileStore.save(name)
         use(antProfile: name)
         await refreshCredential()
@@ -117,15 +129,9 @@ public final class SettingsModel {
         await refreshCredential()
     }
 
-    private var draftedAntProfile: String? {
-        let name = antProfileDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? nil : name
-    }
-
     private func use(antProfile name: String?) {
         backend.setAntProfile(name: name)
         antProfile = name
-        antProfileDraft = name ?? ""
     }
 
     private func refreshCredential() async {

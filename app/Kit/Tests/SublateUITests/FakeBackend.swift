@@ -11,6 +11,7 @@ final class FakeBackend: ContentBackend, SettingsBackend, AppUpdateBackend {
 
     /// What the shell offers when no key is saved in the app and no profile is chosen.
     var shellCredential: String? = "the active ant profile"
+    var listedAntProfiles = ["default", "work"]
     var installedYtdlp: Result<String?, BackendError> = .success("2026.08.19")
     var latestYtdlp: Result<String, BackendError> = .success("2026.09.02")
     var clearing: Result<Void, BackendError> = .success(())
@@ -67,6 +68,10 @@ final class FakeBackend: ContentBackend, SettingsBackend, AppUpdateBackend {
 
     nonisolated func setAntProfile(name: String?) {
         MainActor.assumeIsolated { antProfile = name }
+    }
+
+    func antProfiles() async -> [String] {
+        listedAntProfiles
     }
 
     func credentialSource() async -> String? {

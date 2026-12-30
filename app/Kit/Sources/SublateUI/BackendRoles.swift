@@ -24,6 +24,7 @@ protocol ContentBackend: Sendable {
 protocol SettingsBackend: Sendable {
     func setApiKey(key: String?)
     func setAntProfile(name: String?)
+    func antProfiles() async -> [String]
     func credentialSource() async -> String?
     func ytdlpVersion() async throws -> String?
     func updateYtdlp(force: Bool) async throws -> String?

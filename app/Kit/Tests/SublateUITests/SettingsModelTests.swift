@@ -215,47 +215,77 @@ struct SettingsModelTests {
         await model.start()
 
         #expect(backend.antProfile == "work")
-        #expect(model.antProfileDraft == "work")
+        #expect(model.antProfile == "work")
         #expect(model.credential == .available(source: "ant profile 'work'"))
-        #expect(!model.canSaveAntProfile)
     }
 
-    @Test func savingAProfileStoresTheTrimmedNameAndUsesIt() async {
+    @Test func choosingAProfileStoresItAndUsesItAtOnce() async {
         await model.start()
-        model.antProfileDraft = "  work\n"
-        #expect(model.canSaveAntProfile)
 
-        await model.saveAntProfile()
+        await model.choose(antProfile: "work")
 
         #expect(profileStore.name == "work")
         #expect(backend.antProfile == "work")
-        #expect(model.antProfileDraft == "work")
+        #expect(model.antProfile == "work")
         #expect(model.credential == .available(source: "ant profile 'work'"))
-        #expect(!model.canSaveAntProfile)
     }
 
-    @Test func savingAnEmptyProfileGoesBackToTheActiveOne() async {
+    @Test func choosingNoProfileGoesBackToTheActiveOne() async {
         profileStore.name = "work"
         await model.start()
-        model.antProfileDraft = "  "
-        #expect(model.canSaveAntProfile)
 
-        await model.saveAntProfile()
+        await model.choose(antProfile: nil)
 
         #expect(profileStore.name == nil)
         #expect(backend.antProfile == nil)
-        #expect(model.antProfileDraft.isEmpty)
+        #expect(model.antProfile == nil)
         #expect(model.credential == .available(source: "the active ant profile"))
     }
 
     @Test func aSavedKeyStaysInUseWhenAProfileIsChosen() async {
         keyStore.key = "sk-ant-saved"
         await model.start()
-        model.antProfileDraft = "work"
 
-        await model.saveAntProfile()
+        await model.choose(antProfile: "work")
 
         #expect(backend.antProfile == "work")
         #expect(model.credential == .available(source: "your saved API key"))
+    }
+
+    @Test func aProfileAddedInTheTerminalCanBeChosenAfterARefresh() async {
+        await model.refreshAntProfiles()
+        #expect(model.antProfileChoices == ["default", "work"])
+
+        backend.listedAntProfiles.append("new")
+        await model.refreshAntProfiles()
+
+        #expect(model.antProfileChoices == ["default", "work", "new"])
+    }
+
+    @Test func theChosenProfileStaysAChoiceWhenAntDoesNotListIt() async {
+        profileStore.name = "gone"
+        await model.start()
+        await model.refreshAntProfiles()
+
+        #expect(model.antProfileChoices == ["default", "work", "gone"])
+    }
+
+    @Test func theProfileIsOfferedOnlyWhenThereIsOneToChoose() async {
+        await model.start()
+        #expect(model.offersAntProfile)
+
+        backend.listedAntProfiles = []
+        await model.refreshAntProfiles()
+        #expect(!model.offersAntProfile)
+    }
+
+    @Test func aStoredProfileCanStillBeClearedWithoutAnt() async {
+        backend.listedAntProfiles = []
+        profileStore.name = "work"
+
+        await model.start()
+
+        #expect(model.offersAntProfile)
+        #expect(model.antProfileChoices == ["work"])
     }
 }

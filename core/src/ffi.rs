@@ -165,6 +165,11 @@ impl Backend {
         self.state.credentials().save_profile(name);
     }
 
+    /// The `ant` profiles the user can choose between; none when the shell does not offer `ant`.
+    pub async fn ant_profiles(&self) -> Vec<String> {
+        self.state.credentials().profiles().await
+    }
+
     /// Where the Claude credential comes from, or `None` while the user has yet to provide one.
     pub async fn credential_source(&self) -> Option<String> {
         self.state.credentials().source().await
